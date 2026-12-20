@@ -219,9 +219,14 @@
 		void $effectiveTheme;
 		if (!canvas?.parentElement) return;
 		const parent = canvas.parentElement;
+		let styleFrame: number | null = null;
 
 		const readStyle = () => {
-			requestAnimationFrame(() => {
+			// Roblox mutates ancestor class/style frequently; coalesce bursts and
+			// cancel the pending frame on unmount instead of scheduling per mutation.
+			if (styleFrame !== null) return;
+			styleFrame = requestAnimationFrame(() => {
+				styleFrame = null;
 				if (!parent.isConnected) return;
 				const cs = getComputedStyle(parent);
 				const fontSize = Number.parseFloat(cs.fontSize);
@@ -259,8 +264,21 @@
 
 		readStyle();
 		const observer = new MutationObserver(readStyle);
-		observer.observe(parent, { attributes: true, attributeFilter: ['class', 'style'] });
-		return () => observer.disconnect();
+		// Computed color can be inherited from any ancestor (for example a
+		// tooltip badge whose class changes when switching provider tabs), so
+		// observe the whole ancestor chain rather than only the direct parent.
+		let target: HTMLElement | null = parent;
+		while (target) {
+			observer.observe(target, { attributes: true, attributeFilter: ['class', 'style'] });
+			target = target.parentElement;
+		}
+		return () => {
+			if (styleFrame !== null) {
+				cancelAnimationFrame(styleFrame);
+				styleFrame = null;
+			}
+			observer.disconnect();
+		};
 	});
 
 	$effect(() => {

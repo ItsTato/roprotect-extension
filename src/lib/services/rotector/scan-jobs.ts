@@ -1,4 +1,4 @@
-import { fetchAllFriendIds } from '../roblox/friends';
+import { fetchAllFriendIds, fetchAllFriendRequestIds } from '../roblox/friends';
 import { fetchAllUserGroupIds } from '../roblox/groups';
 import { groupStatusService } from './entity-status';
 import { queryMultipleUsers, getEnabledCustomApis } from './unified-query';
@@ -40,6 +40,8 @@ export interface ScanProgressDetail {
 
 export type ScanProgressCallback = (pct: number, detail?: ScanProgressDetail) => void;
 
+export type FriendScanListKind = 'friends' | 'requests';
+
 // Optional observer used by the friends-page tag filters. The scan already
 // queries every friend, so the filters reuse those results instead of issuing
 // a second full lookup just to know which tags are present.
@@ -79,9 +81,10 @@ const SCAN_PROVIDER_LOGO_OVERRIDES: Record<string, string> = {
 	'system-pasc': getAssetUrl('/assets/pasc-scan.png'),
 	'system-scsn': getAssetUrl('/assets/scsn-scan.png'),
 	'system-rab': getAssetUrl('/assets/rab-scan.png'),
+	'system-simmer': getAssetUrl('/assets/simmer-scan.png'),
 	'system-tase': getAssetUrl('/assets/tase-scan.png')
 };
-const PROVIDER_ORDER = ['system-scsn', 'system-rab', 'system-tase', 'system-pasc'];
+const PROVIDER_ORDER = ['system-scsn', 'system-rab', 'system-simmer', 'system-tase', 'system-pasc'];
 // Deterministic display order regardless of store ordering. Unknown ids sort
 // last so a future provider never jumps ahead of the known ones.
 function sortProviders<T extends { apiId: string }>(providers: T[]): T[] {
@@ -96,7 +99,7 @@ function sortProviders<T extends { apiId: string }>(providers: T[]): T[] {
 // renders from the start instead of waiting for the first batch answer. Includes
 // every enabled API (system and custom) because the denominator counts them all;
 // PASC only appears when it is actually enabled.
-function buildZeroedDetail(total: number): ScanProgressDetail {
+function buildZeroedDetail(total: number, resolved = 0): ScanProgressDetail {
 	const apis = getEnabledCustomApis();
 	const providers = sortProviders(
 		apis.map((api) => ({
@@ -104,7 +107,7 @@ function buildZeroedDetail(total: number): ScanProgressDetail {
 			apiName: api.name,
 			logoUrl: SCAN_PROVIDER_LOGO_OVERRIDES[api.id] ?? api.landscapeImageDataUrl ?? '',
 			fallbackLogoUrl: api.landscapeImageDataUrl ?? '',
-			resolved: 0
+			resolved
 		}))
 	);
 	return { total, providers };
@@ -129,10 +132,9 @@ export async function scanFriendsForUser(
 	onProgress: ScanProgressCallback,
 	signal: AbortSignal,
 	hooks?: FriendScanHooks,
-	resume?: FriendScanResume
+	resume?: FriendScanResume,
+	listKind: FriendScanListKind = 'friends'
 ): Promise<ScanCounts> {
-	const counts: ScanCounts = new Map();
-
 	// A resumed run already knows the friend list, so it skips the paginated
 	// Roblox fetch and only queries the friends a previous context had not
 	// finished. Without a usable resume payload, behave like a fresh scan.
@@ -141,24 +143,22 @@ export async function scanFriendsForUser(
 	if (resumed) {
 		friendIds = [...resumed.friendIds];
 	} else {
-		const fetched = await fetchAllFriendIds(
-			userId,
-			(fetchedCount) => {
-				onProgress(
-					Math.min(fetchedCount * 0.15, SCAN_PHASE_CHECK_START),
-					buildZeroedDetail(fetchedCount)
-				);
-			},
-			signal
-		);
+		const onFetchProgress = (fetchedCount: number) => {
+			onProgress(
+				Math.min(fetchedCount * 0.15, SCAN_PHASE_CHECK_START),
+				buildZeroedDetail(fetchedCount)
+			);
+		};
+		const fetched =
+			listKind === 'requests'
+				? await fetchAllFriendRequestIds(onFetchProgress, signal)
+				: await fetchAllFriendIds(userId, onFetchProgress, signal);
 		friendIds = fetched.map((id) => id.toString());
 	}
 
-	if (friendIds.length === 0) return counts;
+	if (friendIds.length === 0) return new Map();
 
 	hooks?.onFriendIds?.(friendIds);
-
-	onProgress(SCAN_PHASE_CHECK_START, buildZeroedDetail(friendIds.length));
 
 	const lookupContext = isOwnFriends ? LOOKUP_CONTEXT.FRIENDS : undefined;
 	const completed = new Set<string>();
@@ -196,86 +196,83 @@ export async function scanFriendsForUser(
 		for (const [friendId, entry] of resumed.results) {
 			completed.add(friendId);
 			trackBucket(friendId, entry.category, entry.fromIntegration);
-			if (entry.category) increment(counts, entry.category);
-			if (entry.fromIntegration) increment(counts, 'integration');
 		}
 	}
 
 	const pendingIds = friendIds.filter((id) => !completed.has(id));
+	const resumedCompleted = completed.size;
+	const enabledIds: string[] = getEnabledCustomApis().map((api: CustomApiConfig) => api.id);
 
-	const snapshotCounts = (): ScanCounts => new Map(liveCounts);
+	// Restored friends keep the bar and provider readouts at their real
+	// completed position instead of resetting to the friend-ID phase.
+	const initialPct = SCAN_PHASE_CHECK_START + (resumedCompleted / total) * SCAN_PHASE_CHECK_RANGE;
+	const initialDetail = buildZeroedDetail(total, resumedCompleted);
+	onProgress(Math.min(initialPct, FRIEND_SCAN_PROGRESS_MAX), {
+		total,
+		providers: initialDetail.providers,
+		counts: new Map(liveCounts)
+	});
 
-	const results =
-		pendingIds.length === 0
-			? new Map<string, CombinedStatus<UserStatus>>()
-			: await queryMultipleUsers(pendingIds, {
-					lookupContext,
-					signal,
-					onUpdate: (friendId, combined, providers) => {
-						const bucket = combinedResultToCategory(combined);
-						trackBucket(friendId, bucket.category, bucket.fromIntegration);
-						hooks?.onFriendResult?.(friendId, bucket.category, bucket.fromIntegration, combined);
-						const live = snapshotCounts();
+	if (pendingIds.length > 0) {
+		await queryMultipleUsers(pendingIds, {
+			lookupContext,
+			signal,
+			retainResults: false,
+			onUpdate: (friendId, combined, providers) => {
+				const bucket = combinedResultToCategory(combined);
+				trackBucket(friendId, bucket.category, bucket.fromIntegration);
+				hooks?.onFriendResult?.(friendId, bucket.category, bucket.fromIntegration, combined);
 
-						// Completion tracks every enabled API the user can actually access —
-						// system providers plus custom ones — so a friend counts once all of
-						// *their* sources have answered, whichever those are.
-						const enabledIds: string[] = getEnabledCustomApis().map(
-							(api: CustomApiConfig) => api.id
-						);
-						if (enabledIds.length === 0) return; // no APIs configured at all
+				// Completion tracks every enabled API the user can actually access —
+				// system providers plus custom ones — so a friend counts once all of
+				// *their* sources have answered, whichever those are.
+				if (enabledIds.length === 0) return; // no APIs configured at all
 
-						const allResolved = enabledIds.every((id: string) => {
-							const result = combined.get(id);
-							return result && !result.loading;
-						});
-						if (allResolved && !completed.has(friendId)) {
-							completed.add(friendId);
-							hooks?.onFriendComplete?.(friendId, combined);
-						}
-
-						// Advance on ANY provider's answers, not just fully-resolved friends:
-						// holding the bar until the slowest provider finishes its first chunk
-						// is what pinned it at 30%. System and custom providers both report
-						// per-provider counts; the per-friend fallback is only a safety net.
-						if (resumed || providers.length === 0) {
-							const pct =
-								SCAN_PHASE_CHECK_START + (completed.size / total) * SCAN_PHASE_CHECK_RANGE;
-							onProgress(Math.min(pct, FRIEND_SCAN_PROGRESS_MAX), {
-								total,
-								providers: [],
-								counts: live
-							});
-							return;
-						}
-						const resolvedSum = providers.reduce((sum, p) => sum + p.resolved, 0);
-						const pct =
-							SCAN_PHASE_CHECK_START +
-							(resolvedSum / (total * providers.length)) * SCAN_PHASE_CHECK_RANGE;
-						const detail: ScanProgressDetail = {
-							total,
-							counts: live,
-							providers: sortProviders(providers).map((p) => ({
-								apiId: p.apiId,
-								apiName: p.apiName,
-								logoUrl: SCAN_PROVIDER_LOGO_OVERRIDES[p.apiId] ?? p.logoUrl,
-								fallbackLogoUrl: p.logoUrl,
-								resolved: p.resolved
-							}))
-						};
-						onProgress(Math.min(pct, FRIEND_SCAN_PROGRESS_MAX), detail);
-					}
+				const allResolved = enabledIds.every((id: string) => {
+					const result = combined.get(id);
+					return result && !result.loading;
 				});
+				if (allResolved && !completed.has(friendId)) {
+					completed.add(friendId);
+					hooks?.onFriendComplete?.(friendId, combined);
+				}
 
-	for (const [friendId, combined] of results.entries()) {
-		const { category, fromIntegration } = combinedResultToCategory(combined);
-		hooks?.onFriendResult?.(friendId, category, fromIntegration, combined);
-		if (category) increment(counts, category);
-		// Overlaps the severity buckets above, so the scan bar keeps it out of its total
-		if (fromIntegration) increment(counts, 'integration');
+				// Advance on ANY provider's answers, not just fully-resolved friends:
+				// holding the bar until the slowest provider finishes its first chunk
+				// is what pinned it at 30%. System and custom providers both report
+				// per-provider counts; the per-friend fallback is only a safety net.
+				const live = new Map(liveCounts);
+				if (providers.length === 0) {
+					const pct = SCAN_PHASE_CHECK_START + (completed.size / total) * SCAN_PHASE_CHECK_RANGE;
+					onProgress(Math.min(pct, FRIEND_SCAN_PROGRESS_MAX), {
+						total,
+						providers: [],
+						counts: live
+					});
+					return;
+				}
+				const resumedBaseline = resumedCompleted;
+				const resolvedSum = providers.reduce((sum, p) => sum + resumedBaseline + p.resolved, 0);
+				const pct =
+					SCAN_PHASE_CHECK_START +
+					(resolvedSum / (total * providers.length)) * SCAN_PHASE_CHECK_RANGE;
+				const detail: ScanProgressDetail = {
+					total,
+					counts: live,
+					providers: sortProviders(providers).map((p) => ({
+						apiId: p.apiId,
+						apiName: p.apiName,
+						logoUrl: SCAN_PROVIDER_LOGO_OVERRIDES[p.apiId] ?? p.logoUrl,
+						fallbackLogoUrl: p.logoUrl,
+						resolved: resumedBaseline + p.resolved
+					}))
+				};
+				onProgress(Math.min(pct, FRIEND_SCAN_PROGRESS_MAX), detail);
+			}
+		});
 	}
 
-	return counts;
+	return new Map(liveCounts);
 }
 
 export async function scanGroupsForUser(

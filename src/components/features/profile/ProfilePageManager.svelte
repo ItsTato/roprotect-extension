@@ -49,7 +49,7 @@
 	import type { QueueModalManagerInstance } from '../queue/queue-modal-manager';
 	import UserListManager from '../lists/UserListManager.svelte';
 	import GroupListManager from '../groups/GroupListManager.svelte';
-	import FriendsScanPanel from '../friends/FriendsScanPanel.svelte';
+	import FriendsScanBar from '../friends/FriendsScanBar.svelte';
 	import GroupsScanBar from '../groups/GroupsScanBar.svelte';
 	import CipherIndicator from '../cipher/CipherIndicator.svelte';
 
@@ -86,7 +86,7 @@
 	let blurObserverCleanup: (() => void) | null = null;
 	let nameObserverCleanup: (() => void) | null = null;
 	let cipherContainer: HTMLElement | null = null;
-	let friendsScanPanelCleanup: (() => void) | null = null;
+	let friendsScanBarCleanup: (() => void) | null = null;
 	let groupsScanBarCleanup: (() => void) | null = null;
 	// Async setup continues across `await` points; once the controller tears the
 	// manager down, a late continuation must not mount components into a detached tree.
@@ -146,7 +146,7 @@
 		setupFriendWarning();
 
 		await Promise.all([
-			setupCarousel().then(setupFriendsScanPanel),
+			setupCarousel().then(setupFriendsScanBar),
 			setupGroupsShowcase().then(setupGroupsScanBar),
 			setupCipherIndicator()
 		]);
@@ -434,7 +434,7 @@
 		}
 	}
 
-	async function setupFriendsScanPanel() {
+	async function setupFriendsScanBar() {
 		if (!showCarousel) return;
 		if (!get(settings)[SETTINGS_KEYS.FRIENDS_CHECK_ENABLED]) return;
 		const isOwnProfile = userId === getLoggedInUserId();
@@ -451,17 +451,17 @@
 			container.className = COMPONENT_CLASSES.PROFILE_FRIENDS_SCAN_HOST;
 			heading.after(container);
 
-			const component = mount(FriendsScanPanel, {
+			const component = mount(FriendsScanBar, {
 				target: container,
 				props: { userId, isOwnFriends: userId === getLoggedInUserId() }
 			});
 
-			friendsScanPanelCleanup = () => {
+			friendsScanBarCleanup = () => {
 				void unmount(component);
 				container.remove();
 			};
 		} catch (error) {
-			logger.error('Failed to setup friends scan panel:', error);
+			logger.error('Failed to setup friends scan bar:', error);
 		}
 	}
 
@@ -669,8 +669,8 @@
 		if (cipherComponent) void unmount(cipherComponent);
 		unmountMembershipPill();
 
-		friendsScanPanelCleanup?.();
-		friendsScanPanelCleanup = null;
+		friendsScanBarCleanup?.();
+		friendsScanBarCleanup = null;
 		groupsScanBarCleanup?.();
 		groupsScanBarCleanup = null;
 

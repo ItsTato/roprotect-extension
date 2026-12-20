@@ -32,10 +32,17 @@
 	let animationFrameId: number | null = null;
 	let blobUrls: string[] = [];
 	let programs = $state.raw<Program[]>([]);
+	let pendingPrograms: Program[] = [];
 	let geometries: Geometry[] = [];
 	let textures: Texture[] = [];
 	let glRef: WebGL2RenderingContext | WebGLRenderingContext | null = null;
+	let loadAbort: AbortController | null = null;
 	let destroyed = false;
+
+	// Read through a helper so TS control-flow narrowing does not treat a flag
+	// mutated by cleanup during awaits as always false.
+	const isDestroyed = (): boolean => destroyed;
+	const isCanvasConnected = (): boolean => canvasContainer.isConnected;
 
 	onMount(() => {
 		void initializeViewer();
@@ -50,16 +57,17 @@
 		}
 	});
 
-	function cleanup(): void {
-		destroyed = true;
-		if (animationFrameId !== null) cancelAnimationFrame(animationFrameId);
-		if (orbitControls) orbitControls.remove();
+	function disposeResources(): void {
+		loadAbort?.abort();
+		loadAbort = null;
 
 		// Free GPU resources before dropping references because OGL does not register finalizers
 		for (const program of programs) program.remove();
+		for (const program of pendingPrograms) program.remove();
 		for (const geometry of geometries) geometry.remove();
 		if (glRef) for (const tex of textures) glRef.deleteTexture(tex.texture);
 		programs = [];
+		pendingPrograms = [];
 		geometries = [];
 		textures = [];
 
@@ -67,9 +75,23 @@
 		if (canvas) canvas.remove();
 
 		glRef?.getExtension('WEBGL_lose_context')?.loseContext();
+		glRef = null;
 
 		for (const url of blobUrls) URL.revokeObjectURL(url);
 		blobUrls = [];
+	}
+
+	function cleanup(): void {
+		destroyed = true;
+		if (animationFrameId !== null) {
+			cancelAnimationFrame(animationFrameId);
+			animationFrameId = null;
+		}
+		if (orbitControls) {
+			orbitControls.remove();
+			orbitControls = null;
+		}
+		disposeResources();
 	}
 
 	async function initializeViewer(): Promise<void> {
@@ -85,11 +107,11 @@
 				return;
 			}
 
-			if (!canvasContainer.isConnected) return;
+			if (isDestroyed() || !isCanvasConnected()) return;
 
 			await loadScene(metadata);
 		} catch (error) {
-			if (!canvasContainer.isConnected) return;
+			if (isDestroyed() || !isCanvasConnected()) return;
 
 			if (error instanceof Roblox3DBlockedError) {
 				isBlocked = true;
@@ -97,6 +119,9 @@
 				logger.error('Failed to load 3D viewer:', error);
 				hasError = true;
 			}
+			// A mid-load failure can leave partial GPU resources behind until the
+			// component unmounts; free them immediately.
+			disposeResources();
 			isLoading = false;
 		}
 	}
@@ -108,7 +133,7 @@
 			{ Mesh: OBJMesh, MaterialLibrary }
 		] = await Promise.all([import('ogl'), import('webgl-obj-loader')]);
 
-		if (!canvasContainer.isConnected) return;
+		if (isDestroyed() || !isCanvasConnected()) return;
 
 		const renderer = new Renderer({
 			width,
@@ -121,6 +146,10 @@
 		glRef = gl;
 		// eslint-disable-next-line svelte/no-dom-manipulating -- OGL requires direct DOM access for its canvas
 		canvasContainer.append(gl.canvas);
+		const abortController = new AbortController();
+		loadAbort = abortController;
+		const { signal } = abortController;
+		const isAborted = (): boolean => signal.aborted;
 
 		const camera = new Camera(gl, {
 			fov: metadata.camera.fov,
@@ -159,19 +188,28 @@
 			metadata.textureHashes.map(async (hash, i) => {
 				const url = textureUrls[i];
 				if (!url) throw new Error(`Missing texture URL at index ${String(i)}`);
-				const response = await fetch(url);
+				const response = await fetch(url, { signal });
 				if (!response.ok) throw new Error(`Failed to fetch texture: ${String(response.status)}`);
 				const blob = await response.blob();
+				if (isDestroyed() || isAborted() || !isCanvasConnected()) return;
 				const blobUrl = URL.createObjectURL(blob);
 				blobUrls.push(blobUrl);
 				textureBlobUrls[hash] = blobUrl;
 			})
 		);
+		if (isDestroyed() || isAborted() || !isCanvasConnected()) {
+			disposeResources();
+			return;
+		}
 
 		const mtlUrl = resolveCdnUrl(metadata.mtlHash);
-		const mtlResponse = await fetch(mtlUrl);
+		const mtlResponse = await fetch(mtlUrl, { signal });
 		if (!mtlResponse.ok) throw new Error(`Failed to fetch MTL: ${String(mtlResponse.status)}`);
 		let mtlContent = await mtlResponse.text();
+		if (isDestroyed() || isAborted() || !isCanvasConnected()) {
+			disposeResources();
+			return;
+		}
 		for (const [hash, blobUrl] of Object.entries(textureBlobUrls)) {
 			mtlContent = mtlContent.split(hash).join(blobUrl);
 		}
@@ -181,9 +219,13 @@
 		const mtlLib = new MaterialLibrary(mtlContent);
 
 		const objUrl = resolveCdnUrl(metadata.objHash);
-		const objResponse = await fetch(objUrl);
+		const objResponse = await fetch(objUrl, { signal });
 		if (!objResponse.ok) throw new Error(`Failed to fetch OBJ: ${String(objResponse.status)}`);
 		let objContent = await objResponse.text();
+		if (isDestroyed() || isAborted() || !isCanvasConnected()) {
+			disposeResources();
+			return;
+		}
 
 		// Roblox OBJ includes vertex colors (v x y z r g b a), keep only position
 		objContent = objContent.replaceAll(/^(v\s+\S+\s+\S+\s+\S+)\s.+$/gm, '$1');
@@ -191,8 +233,10 @@
 		const objMesh = new OBJMesh(objContent);
 
 		// The component may unmount during the awaits above so re-check before touching DOM
-		// eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- isConnected can change across awaits
-		if (!canvasContainer.isConnected) return;
+		if (isDestroyed() || isAborted() || !isCanvasConnected()) {
+			disposeResources();
+			return;
+		}
 
 		// Shared vertex data across all material groups
 		const positions = new Float32Array(objMesh.vertices);
@@ -208,10 +252,13 @@
 
 			const img = new Image();
 			await new Promise<void>((resolve, reject) => {
-				img.addEventListener('load', () => resolve());
-				img.addEventListener('error', reject);
+				img.addEventListener('load', () => resolve(), { once: true });
+				img.addEventListener('error', () => reject(new Error('Texture image failed')), {
+					once: true
+				});
 				img.src = blobUrl;
 			});
+			if (isDestroyed() || isAborted()) throw new DOMException('Aborted', 'AbortError');
 
 			const tex = new Texture(gl, { generateMipmaps: true });
 			tex.image = img;
@@ -231,6 +278,10 @@
 			let diffuseTexture: InstanceType<typeof Texture> | null = null;
 			if (material?.mapDiffuse.filename) {
 				diffuseTexture = await loadTexture(material.mapDiffuse.filename);
+			}
+			if (isDestroyed() || isAborted() || !isCanvasConnected()) {
+				disposeResources();
+				return;
 			}
 
 			const diffuseColor = material?.diffuse ?? [1, 1, 1];
@@ -261,19 +312,19 @@
 				transparent: false
 			});
 			newPrograms.push(program);
+			pendingPrograms.push(program);
 
 			const mesh = new Mesh(gl, { geometry, program });
 			mesh.setParent(scene);
 		}
 		// Unmounted mid-load as cleanup already ran, so free what we created and skip the render loop
-		if (destroyed) {
-			for (const program of newPrograms) program.remove();
-			for (const geometry of geometries) geometry.remove();
-			for (const tex of textures) gl.deleteTexture(tex.texture);
+		if (isDestroyed() || isAborted() || !isCanvasConnected()) {
+			disposeResources();
 			return;
 		}
 
 		programs = newPrograms;
+		pendingPrograms = [];
 
 		isLoading = false;
 

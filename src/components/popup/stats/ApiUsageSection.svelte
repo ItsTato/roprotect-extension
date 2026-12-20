@@ -10,6 +10,7 @@
 	const SERVICE_FALLBACK_LABELS: Record<string, string> = {
 		scsn: 'SIGMANET',
 		rab: 'RAB',
+		simmer: 'Simmer',
 		tase: 'TASE'
 	};
 
@@ -30,6 +31,7 @@
 	function serviceLabel(service: string): string {
 		if (service === 'scsn') return $_('usage_service_scsn');
 		if (service === 'rab') return $_('usage_service_rab');
+		if (service === 'simmer') return $_('usage_service_simmer');
 		if (service === 'tase') return $_('usage_service_tase');
 		return SERVICE_FALLBACK_LABELS[service] ?? service.toUpperCase();
 	}

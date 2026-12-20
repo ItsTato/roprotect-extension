@@ -532,7 +532,8 @@
 		if (pageType === PAGE_TYPES.HOME) return true;
 
 		if (pageType === PAGE_TYPES.FRIENDS_LIST) {
-			if (getFriendsListTab() !== 'friends') return false;
+			const tab = getFriendsListTab();
+			if (tab !== 'friends' && tab !== 'requests') return false;
 
 			const pathname = globalThis.location.pathname;
 			if (pathname === '/users/friends' || pathname === '/users/friends/') {
@@ -730,6 +731,12 @@
 
 		const removed = mountedComponents.removeOrphans(liveUserIds);
 		if (removed.length > 0) {
+			// Drop cached statuses for cards that left the DOM (virtualized or
+			// paginated lists) so long browsing sessions cannot retain every user.
+			for (const userId of removed) {
+				userStatuses.delete(userId);
+				processedUsers.delete(userId);
+			}
 			logger.debug(`Cleaning up ${String(removed.length)} orphaned components for ${pageType}`);
 		}
 	}

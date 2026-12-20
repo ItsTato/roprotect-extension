@@ -11,7 +11,7 @@ import {
 	type PascRecord,
 	type PascReferral
 } from '../../data/pasc';
-import { PASC_MISSING_BADGE, pickHighestSeveritySystemResult } from './status-utils';
+import { PASC_MISSING_BADGE } from './status-utils';
 import { STATUS } from '../../types/constants';
 
 // Maps a real system-pasc lookup result onto the PASC tab view model.
@@ -173,7 +173,7 @@ export function mapPascUserStatus(
 	};
 }
 
-const RELIED_UPON_ORDER = ['system-scsn', 'system-rab', 'system-tase'] as const;
+const RELIED_UPON_ORDER = ['system-scsn', 'system-rab', 'system-simmer', 'system-tase'] as const;
 
 const RELIED_UPON_LABELS: Record<
 	(typeof RELIED_UPON_ORDER)[number],
@@ -181,6 +181,7 @@ const RELIED_UPON_LABELS: Record<
 > = {
 	'system-scsn': 'SIGMANET',
 	'system-rab': 'RAB',
+	'system-simmer': 'Simmer',
 	'system-tase': 'TASE'
 };
 
@@ -207,19 +208,38 @@ export function liveProviderVerdicts(
 	return rows;
 }
 
+const REFERRAL_FLAG_SEVERITY: Record<PascFlag, number> = {
+	unsafe: 8,
+	redacted: 7,
+	mixed: 6,
+	flagged: 5,
+	past_offender: 4,
+	queued: 3,
+	provisional: 2,
+	unknown: 1,
+	safe: 0
+};
+
 // Referral for users with no PASC record: the highest relied-upon provider
-// verdict (most severe wins, same order the override projection uses).
+// verdict (most severe wins, ties keep provider order).
 export function pickLivePascReferral(
 	combined: CombinedStatus<UserStatus> | null | undefined
 ): PascReferral | null {
 	if (!combined) return null;
-	const automatic = new Map(
-		[...combined.entries()].filter(([id]) => (RELIED_UPON_ORDER as readonly string[]).includes(id))
-	);
-	const worst = pickHighestSeveritySystemResult(automatic);
-	const flagType = worst?.[1].data?.flagType;
-	if (worst === undefined || flagType === undefined) return null;
-	const flag: PascFlag | undefined = NUMERIC_TO_PASC_FLAG[flagType];
-	if (!flag) return null;
-	return { provider: worst[1].apiName, flag };
+
+	let best: PascReferral | null = null;
+	let bestSeverity = -1;
+	for (const apiId of RELIED_UPON_ORDER) {
+		const result = combined.get(apiId);
+		const flagType = result?.data?.flagType;
+		if (!result || flagType === undefined) continue;
+		const flag = NUMERIC_TO_PASC_FLAG[flagType];
+		if (!flag) continue;
+		const severity = REFERRAL_FLAG_SEVERITY[flag];
+		if (severity <= bestSeverity) continue;
+		bestSeverity = severity;
+		best = { provider: result.apiName, flag };
+	}
+
+	return best;
 }

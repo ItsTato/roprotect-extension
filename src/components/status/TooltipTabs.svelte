@@ -4,12 +4,15 @@
 	import { logger } from '@/lib/utils/logging/logger';
 	import { updateSetting } from '@/lib/stores/settings';
 
+	import { _ } from 'svelte-i18n';
+
 	export interface TabInfo {
 		id: string;
 		name: string;
 		loading: boolean;
 		error: boolean;
 		noData: boolean;
+		flagged: boolean;
 		landscapeImageDataUrl: string | undefined;
 	}
 
@@ -48,6 +51,14 @@
 				title={tab.name}
 				type="button"
 			>
+				{#if tab.flagged}
+					<span
+						class="tooltip-tab-flagged-indicator"
+						aria-label={$_('tooltip_tab_flagged')}
+						role="img"
+						title={$_('tooltip_tab_flagged')}
+					></span>
+				{/if}
 				{#if hasImage}
 					<img
 						class="tooltip-tab-image"

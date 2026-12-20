@@ -6,7 +6,7 @@ import { getStorage } from '@/lib/utils/storage';
 import { logger } from '@/lib/utils/logging/logger';
 import { makeHttpRequest } from '../http-client';
 
-const SERVICE_ORDER = ['scsn', 'rab', 'tase', 'pasc'] as const;
+const SERVICE_ORDER = ['scsn', 'rab', 'simmer', 'tase', 'pasc'] as const;
 
 function emptyUsage(hasApiKey: boolean): ApiUsage {
 	return {

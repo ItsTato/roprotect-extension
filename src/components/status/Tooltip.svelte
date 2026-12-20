@@ -14,7 +14,11 @@
 	import type { ReviewerInfo, UserStatus, ApiResponse } from '@/lib/types/api';
 	import { logger } from '@/lib/utils/logging/logger';
 	import { extractErrorMessage, sanitizeEntityId } from '@/lib/utils/dom/sanitizer';
-	import { calculateStatusBadges, isPascRecordPresent } from '@/lib/utils/status/status-utils';
+	import {
+		calculateStatusBadges,
+		isPascRecordPresent,
+		isProviderFlaggedResult
+	} from '@/lib/utils/status/status-utils';
 	import { ENGINE_STATUS_BY_COMPAT, ENGINE_STATUS_KEY } from '@/lib/utils/status/engine-status';
 	import {
 		outfitSnapshotService,
@@ -89,7 +93,6 @@
 		Clock,
 		LoaderCircle,
 		Check,
-		RefreshCw,
 		Languages,
 		FileText,
 		Ban,
@@ -103,10 +106,12 @@
 		Copy
 	} from '@lucide/svelte';
 	import LoadingSpinner from '../ui/LoadingSpinner.svelte';
+	import AppLogo from '../ui/AppLogo.svelte';
 	import CanvasText from '../ui/CanvasText.svelte';
 	import DiscordAccountsEvidence from './DiscordAccountsEvidence.svelte';
 	import OutfitSnapshotLightbox from '../features/outfit/OutfitSnapshotLightbox.svelte';
 	import TooltipTabs from './TooltipTabs.svelte';
+	import TooltipProviderList from './TooltipProviderList.svelte';
 	import HoverPopover from './HoverPopover.svelte';
 	import OverlayPortal from '@/components/overlay/OverlayPortal.svelte';
 	import {
@@ -218,7 +223,7 @@
 	let hoverPopover: HoverPopoverInstance | undefined = $state();
 	let userInfo: UserInfo | null = $state(null);
 	let groupInfo: GroupInfo | null = $state(null);
-	const SYSTEM_API_IDS = ['system-scsn', 'system-rab', 'system-tase'] as const;
+	const SYSTEM_API_IDS = ['system-scsn', 'system-rab', 'system-simmer', 'system-tase'] as const;
 	function isSystemApiTab(tabId: string): boolean {
 		return SYSTEM_API_IDS.includes(tabId as (typeof SYSTEM_API_IDS)[number]);
 	}
@@ -279,7 +284,24 @@
 	const activeLoading = $derived(activeApiResult?.loading ?? false);
 
 	const tabs = $derived.by(() => {
-		if (!userStatus) return [];
+		const resolveImage = (apiId: string, image: string | undefined): string | undefined =>
+			apiId === 'system-scsn'
+				? $effectiveTheme === 'dark'
+					? getAssetUrl('/assets/SIGMANET-LIGHT-P.png')
+					: getAssetUrl('/assets/SIGMANET-DARK-P.png')
+				: image;
+
+		if (!userStatus) {
+			return getEnabledCustomApis().map((api) => ({
+				id: api.id,
+				name: api.name,
+				loading: true,
+				error: false,
+				noData: false,
+				flagged: false,
+				landscapeImageDataUrl: resolveImage(api.id, api.landscapeImageDataUrl)
+			}));
+		}
 
 		const entries = Array.from(userStatus.entries(), ([apiId, result]) => ({
 			id: apiId,
@@ -287,14 +309,10 @@
 			loading: result.loading,
 			error: !!result.error && !result.data,
 			noData: !result.loading && !result.error && !result.data,
+			flagged: isProviderFlaggedResult(result),
 			// SIGMANET always uses the dedicated P mark, flipped against the
 			// active theme so it stays legible on the tab surface.
-			landscapeImageDataUrl:
-				apiId === 'system-scsn'
-					? $effectiveTheme === 'dark'
-						? getAssetUrl('/assets/SIGMANET-LIGHT-P.png')
-						: getAssetUrl('/assets/SIGMANET-DARK-P.png')
-					: result.landscapeImageDataUrl
+			landscapeImageDataUrl: resolveImage(apiId, result.landscapeImageDataUrl)
 		}));
 		return entries;
 	});
@@ -500,6 +518,7 @@
 	const isSafeUserWithQueueOnly = $derived(
 		!isGroup &&
 			isSystemApiTab(activeTab) && // Only show queue on system API tabs
+			activeTab !== 'system-simmer' && // Simmer safe records carry status badges
 			activeUserStatus &&
 			(activeUserStatus.flagType === STATUS.FLAGS.SAFE ||
 				(activeUserStatus.flagType === STATUS.FLAGS.QUEUED && activeUserStatus.processed === true))
@@ -548,7 +567,8 @@
 	);
 
 	const customApiBadges = $derived.by(() => {
-		if (isSystemApiTab(activeTab) || isGroup || !userStatus) return [];
+		if ((isSystemApiTab(activeTab) && activeTab !== 'system-simmer') || isGroup || !userStatus)
+			return [];
 
 		const data = userStatus.get(activeTab)?.data;
 		return data && 'badges' in data ? (data.badges ?? []) : [];
@@ -934,6 +954,8 @@
 		event.stopPropagation();
 		onQueue?.(true, activeUserStatus);
 	}
+	// The metadata button is removed from the UI, but keep the reprocess flow wired for reuse.
+	void handleReprocessRequest;
 
 	function toggleOptionsMenu(event: MouseEvent) {
 		event.stopPropagation();
@@ -1478,7 +1500,7 @@
 {#snippet metadataSection()}
 	{@const metadata = metadataInfo}
 	{#if metadata}
-		<div class="tooltip-metadata">
+		<div class="tooltip-metadata" data-outdated={isOutdated ? 'true' : undefined}>
 			{#if metadata.queuedTime}
 				<div class="tooltip-metadata-item" title={metadata.queuedExact}>
 					<Clock class="tooltip-metadata-icon" size={10} strokeWidth={2} />
@@ -1513,18 +1535,6 @@
 					<span class="tooltip-metadata-label">{$_('tooltip_metadata_last_updated')}</span>
 					<span class="tooltip-metadata-value">{metadata.lastUpdatedTime}</span>
 				</div>
-			{/if}
-
-			{#if isOutdated && !metadata.isProcessing}
-				<button
-					class="tooltip-metadata-reprocess"
-					onclick={handleReprocessRequest}
-					title={$_('tooltip_metadata_reprocess_title')}
-					type="button"
-				>
-					<RefreshCw class="tooltip-metadata-icon" size={10} strokeWidth={2} />
-					<span class="tooltip-metadata-label">{$_('tooltip_metadata_reprocess_button')}</span>
-				</button>
 			{/if}
 		</div>
 	{/if}
@@ -2338,19 +2348,11 @@
 		role="button"
 		tabindex="0"
 	>
-		<TooltipTabs onSelect={handleTabSelect} {tabs} bind:activeTab />
-
 		<!-- Sticky header -->
 		<div bind:this={stickyHeaderRef} class="tooltip-sticky-header">
-			<!-- Simple header -->
-			<div id="tooltip-header" class="tooltip-header">
-				<div class="header-message tooltip-header-message">
-					{@render headerMessageSection(headerMessage, false)}
-				</div>
+			<div id="tooltip-header" class="tooltip-preview-brand">
+				<span class="tooltip-preview-brand-logo"><AppLogo /></span>
 			</div>
-
-			<!-- Reviewer Section -->
-			{@render reviewerSection()}
 		</div>
 
 		<!-- Content -->
@@ -2360,7 +2362,7 @@
 			class="tooltip-scrollable-content px-3 py-2 text-start"
 			class:flex-1={!!tooltipDimensions.height}
 		>
-			{@render tooltipContent()}
+			<TooltipProviderList {entityType} {tabs} {userStatus} />
 		</div>
 
 		<!-- Resize Handle -->

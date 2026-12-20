@@ -199,7 +199,10 @@
 			showBadgeExpansion = true;
 		}
 
-		if (tooltipBlocked || showExpandedTooltip) return;
+		// While initial results are still loading, let the hover preview open so
+		// each pending provider can show its own loading row.
+		const loadingHoverAllowed = statusConfig.iconName === 'loading';
+		if ((tooltipBlocked && !loadingHoverAllowed) || showExpandedTooltip) return;
 
 		clearHoverTimeout();
 

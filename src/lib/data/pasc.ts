@@ -95,7 +95,7 @@ export interface PascReferral {
 }
 
 export interface PascProviderVerdict {
-	provider: 'SIGMANET' | 'RAB' | 'TASE';
+	provider: 'SIGMANET' | 'RAB' | 'Simmer' | 'TASE';
 	flag: PascFlag;
 	// Translation key for the verdict label.
 	detail: string;

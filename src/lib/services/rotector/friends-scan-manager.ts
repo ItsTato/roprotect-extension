@@ -13,9 +13,16 @@ import type { CombinedStatus, CustomApiResult } from '../../types/custom-api';
 import { isAbortError } from '../../utils/abort';
 import { logger } from '../../utils/logging/logger';
 import type { ScanCategory } from '../../utils/status/scan-category';
-import { getStorage, removeStorage, setStorage, subscribeStorageKey } from '../../utils/storage';
+import {
+	getStorage,
+	removeStorage,
+	setStorage,
+	setStorageMulti,
+	subscribeStorageKey
+} from '../../utils/storage';
 import {
 	scanFriendsForUser,
+	type FriendScanListKind,
 	type FriendScanResume,
 	type ScanCounts,
 	type ScanProgressDetail
@@ -26,6 +33,7 @@ export type FriendsScanPhase = 'scanning' | 'complete' | 'error';
 export interface FriendsScanState {
 	userId: string | null;
 	isOwnFriends: boolean;
+	listKind: FriendScanListKind;
 	phase: FriendsScanPhase;
 	percent: number;
 	detail: ScanProgressDetail | null;
@@ -40,6 +48,7 @@ export interface FriendsScanState {
 export const friendsScanState = writable<FriendsScanState>({
 	userId: null,
 	isOwnFriends: false,
+	listKind: 'friends',
 	phase: 'scanning',
 	percent: 0,
 	detail: null,
@@ -85,6 +94,7 @@ interface PersistedFriendsScan {
 	version: 1;
 	userId: string;
 	isOwnFriends: boolean;
+	listKind: FriendScanListKind;
 	phase: FriendsScanPhase;
 	percent: number;
 	detail: PersistedScanDetail | null;
@@ -103,10 +113,14 @@ interface PersistedHeartbeat {
 interface ScanSession {
 	userId: string;
 	isOwnFriends: boolean;
+	listKind: FriendScanListKind;
 	subscribers: number;
 	controller: AbortController | null;
 	releaseTimer: ReturnType<typeof setTimeout> | null;
 	persistTimer: ReturnType<typeof setTimeout> | null;
+	persistInFlight: boolean;
+	persistPending: boolean;
+	publishScheduled: boolean;
 	followTimer: ReturnType<typeof setTimeout> | null;
 	heartbeatTimer: ReturnType<typeof setInterval> | null;
 	unsubscribeStorage: (() => void) | null;
@@ -123,12 +137,12 @@ interface ScanSession {
 
 let session: ScanSession | null = null;
 
-function stateKey(userId: string): string {
-	return `${STATE_KEY_PREFIX}${userId}`;
+function stateKey(userId: string, listKind: FriendScanListKind): string {
+	return `${STATE_KEY_PREFIX}${listKind}:${userId}`;
 }
 
-function heartbeatKey(userId: string): string {
-	return `${HEARTBEAT_KEY_PREFIX}${userId}`;
+function heartbeatKey(userId: string, listKind: FriendScanListKind): string {
+	return `${HEARTBEAT_KEY_PREFIX}${listKind}:${userId}`;
 }
 
 function isWriter(target: ScanSession): boolean {
@@ -139,10 +153,26 @@ function publish(target: ScanSession): void {
 	if (session === target) friendsScanState.set(target.state);
 }
 
-function emptyState(userId: string | null, isOwnFriends = false): FriendsScanState {
+// Provider callbacks arrive per user and per provider; coalesce bursts into a
+// single store notification per microtask instead of re-rendering every step.
+function schedulePublish(target: ScanSession): void {
+	if (target.publishScheduled) return;
+	target.publishScheduled = true;
+	queueMicrotask(() => {
+		target.publishScheduled = false;
+		if (session === target) friendsScanState.set(target.state);
+	});
+}
+
+function emptyState(
+	userId: string | null,
+	isOwnFriends = false,
+	listKind: FriendScanListKind = 'friends'
+): FriendsScanState {
 	return {
 		userId,
 		isOwnFriends,
+		listKind,
 		phase: 'scanning',
 		percent: 0,
 		detail: null,
@@ -151,7 +181,19 @@ function emptyState(userId: string | null, isOwnFriends = false): FriendsScanSta
 }
 
 function serializeCombined(combined: CombinedStatus<UserStatus>): SerializedCombined {
-	return [...combined.entries()];
+	return [...combined.entries()].map(([apiId, result]) => {
+		// Custom API logos may be large base64 data URLs; they are configuration,
+		// not result data, and repeating them across every persisted friend bloats
+		// both storage writes and memory. Extension URLs are cheap and kept.
+		if (!result.landscapeImageDataUrl?.startsWith('data:')) return [apiId, result];
+		return [apiId, { ...result, landscapeImageDataUrl: undefined }];
+	});
+}
+
+function keepCombinedStatus(category: ScanCategory | null): boolean {
+	// Safe friends are not shown in the filtered card grid; keeping their full
+	// provider payloads in memory (and duplicate maps) is unnecessary.
+	return category !== null && category !== 'safe';
 }
 
 function deserializeCombined(entries: SerializedCombined): CombinedStatus<UserStatus> {
@@ -183,6 +225,7 @@ function buildPersisted(target: ScanSession): PersistedFriendsScan {
 		version: 1,
 		userId: target.userId,
 		isOwnFriends: target.isOwnFriends,
+		listKind: target.listKind,
 		phase: target.state.phase,
 		percent: target.state.percent,
 		detail,
@@ -194,12 +237,19 @@ function buildPersisted(target: ScanSession): PersistedFriendsScan {
 	};
 }
 
-async function readPersisted(userId: string): Promise<PersistedFriendsScan | null> {
-	const value = await getStorage<PersistedFriendsScan | null>('local', stateKey(userId), null);
-	if (value?.userId !== userId) return null;
+async function readPersisted(
+	userId: string,
+	listKind: FriendScanListKind
+): Promise<PersistedFriendsScan | null> {
+	const value = await getStorage<PersistedFriendsScan | null>(
+		'local',
+		stateKey(userId, listKind),
+		null
+	);
+	if (value?.userId !== userId || value.listKind !== listKind) return null;
 
 	if (Date.now() - value.updatedAt > RESUME_TTL_MS) {
-		void removeStorage('local', [stateKey(userId), heartbeatKey(userId)]);
+		void removeStorage('local', [stateKey(userId, listKind), heartbeatKey(userId, listKind)]);
 		return null;
 	}
 
@@ -232,7 +282,9 @@ function applyPersisted(
 		const combined: CombinedStatus<UserStatus> = entry.combined
 			? deserializeCombined(entry.combined)
 			: new Map<string, CustomApiResult<UserStatus>>();
-		target.statuses.set(friendId, combined);
+		if (keepCombinedStatus(entry.category)) {
+			target.statuses.set(friendId, combined);
+		}
 		target.buckets.set(friendId, {
 			category: entry.category,
 			fromIntegration: entry.fromIntegration
@@ -245,6 +297,7 @@ function applyPersisted(
 	target.state = {
 		userId: target.userId,
 		isOwnFriends: persisted.isOwnFriends,
+		listKind: target.listKind,
 		phase: persisted.phase,
 		percent: Math.max(target.state.percent, persisted.percent),
 		detail: persisted.detail ? { ...persisted.detail } : null,
@@ -258,6 +311,8 @@ function applyPersisted(
 		failFriendsScan(target.userId);
 	}
 }
+
+const EMPTY_COMBINED: CombinedStatus<UserStatus> = new Map();
 
 function buildResume(target: ScanSession): FriendScanResume | null {
 	if (target.friendIds.length === 0) return null;
@@ -277,7 +332,7 @@ function buildResume(target: ScanSession): FriendScanResume | null {
 		results.set(friendId, {
 			category: bucket.category,
 			fromIntegration: bucket.fromIntegration,
-			combined: target.statuses.get(friendId) ?? new Map<string, CustomApiResult<UserStatus>>()
+			combined: target.statuses.get(friendId) ?? EMPTY_COMBINED
 		});
 	}
 
@@ -286,12 +341,34 @@ function buildResume(target: ScanSession): FriendScanResume | null {
 
 function persistNow(target: ScanSession): void {
 	if (session !== target || !isWriter(target)) return;
+	if (target.persistInFlight) {
+		target.persistPending = true;
+		return;
+	}
+	target.persistInFlight = true;
+	target.persistPending = false;
 	const record = buildPersisted(target);
-	void setStorage('local', stateKey(target.userId), record);
-	void setStorage('local', heartbeatKey(target.userId), {
+	const heartbeat = {
 		writerId: target.writerId,
 		updatedAt: Date.now()
-	} satisfies PersistedHeartbeat);
+	} satisfies PersistedHeartbeat;
+	void setStorageMulti('local', {
+		[stateKey(target.userId, target.listKind)]: record,
+		[heartbeatKey(target.userId, target.listKind)]: heartbeat
+	})
+		.catch(() => {})
+		.finally(() => {
+			target.persistInFlight = false;
+			if (
+				target.persistPending &&
+				session === target &&
+				!target.following &&
+				target.writerId === WRITER_ID
+			) {
+				target.persistPending = false;
+				persistNow(target);
+			}
+		});
 }
 
 function schedulePersist(target: ScanSession): void {
@@ -302,15 +379,20 @@ function schedulePersist(target: ScanSession): void {
 	}, PERSIST_INTERVAL_MS);
 }
 
+function writeHeartbeat(target: ScanSession): void {
+	if (session !== target || !isWriter(target)) return;
+	void setStorage('local', heartbeatKey(target.userId, target.listKind), {
+		writerId: target.writerId,
+		updatedAt: Date.now()
+	} satisfies PersistedHeartbeat);
+}
+
 function startHeartbeat(target: ScanSession): void {
 	if (target.heartbeatTimer !== null) return;
-	target.heartbeatTimer = setInterval(() => {
-		if (session !== target || !isWriter(target)) return;
-		void setStorage('local', heartbeatKey(target.userId), {
-			writerId: target.writerId,
-			updatedAt: Date.now()
-		} satisfies PersistedHeartbeat);
-	}, HEARTBEAT_MS);
+	// Claim liveness immediately so a tab opening right after this one sees an
+	// active writer instead of starting a duplicate scan.
+	writeHeartbeat(target);
+	target.heartbeatTimer = setInterval(() => writeHeartbeat(target), HEARTBEAT_MS);
 }
 
 function stopHeartbeat(target: ScanSession): void {
@@ -343,8 +425,8 @@ async function takeOver(target: ScanSession): Promise<void> {
 	const claim = buildPersisted(target);
 	claim.writerId = WRITER_ID;
 	claim.updatedAt = Date.now();
-	await setStorage('local', stateKey(target.userId), claim);
-	await setStorage('local', heartbeatKey(target.userId), {
+	await setStorage('local', stateKey(target.userId, target.listKind), claim);
+	await setStorage('local', heartbeatKey(target.userId, target.listKind), {
 		writerId: WRITER_ID,
 		updatedAt: Date.now()
 	} satisfies PersistedHeartbeat);
@@ -352,7 +434,7 @@ async function takeOver(target: ScanSession): Promise<void> {
 	await new Promise((resolve) => setTimeout(resolve, TAKEOVER_JITTER_MS));
 	if (session !== target) return;
 
-	const latest = await readPersisted(target.userId);
+	const latest = await readPersisted(target.userId, target.listKind);
 	if (latest && latest.writerId !== WRITER_ID) {
 		target.lastSeenAt = latest.updatedAt;
 		applyPersisted(target, latest, false);
@@ -365,15 +447,21 @@ async function takeOver(target: ScanSession): Promise<void> {
 	target.unsubscribeStorage?.();
 	target.unsubscribeStorage = null;
 	startHeartbeat(target);
+	persistNow(target);
 	void runScan(target, buildResume(target));
 }
 
 function subscribeToPersisted(target: ScanSession): void {
 	const unsubscribeState = subscribeStorageKey<PersistedFriendsScan | undefined>(
 		'local',
-		stateKey(target.userId),
+		stateKey(target.userId, target.listKind),
 		(value) => {
-			if (session !== target || value?.userId !== target.userId) return;
+			if (
+				session !== target ||
+				value?.userId !== target.userId ||
+				value.listKind !== target.listKind
+			)
+				return;
 			if (value.writerId === WRITER_ID) return;
 			if (value.updatedAt < target.lastSeenAt) return;
 
@@ -390,7 +478,7 @@ function subscribeToPersisted(target: ScanSession): void {
 
 	const unsubscribeHeartbeat = subscribeStorageKey<PersistedHeartbeat | undefined>(
 		'local',
-		heartbeatKey(target.userId),
+		heartbeatKey(target.userId, target.listKind),
 		(value) => {
 			if (session !== target || !value || value.writerId === WRITER_ID) return;
 			target.lastSeenAt = Math.max(target.lastSeenAt, value.updatedAt);
@@ -412,12 +500,15 @@ function cancelRelease(target: ScanSession): void {
 
 function scheduleRelease(target: ScanSession): void {
 	if (target.releaseTimer !== null) return;
-	const delay = target.controller ? RELEASE_GRACE_MS : RESUME_TTL_MS;
+	// Release the in-memory session shortly after the last subscriber leaves even
+	// when the scan is complete. The persisted record stays for resume via
+	// RESUME_TTL_MS, so keeping every friend's status maps in memory for minutes
+	// after leaving the page is unnecessary.
 	target.releaseTimer = setTimeout(() => {
 		target.releaseTimer = null;
 		if (session !== target || target.subscribers > 0) return;
 		stopSession(target, false);
-	}, delay);
+	}, RELEASE_GRACE_MS);
 }
 
 function stopSession(target: ScanSession, clearPersisted: boolean): void {
@@ -433,9 +524,13 @@ function stopSession(target: ScanSession, clearPersisted: boolean): void {
 		clearTimeout(target.persistTimer);
 		target.persistTimer = null;
 	}
+	target.persistPending = false;
 
 	if (clearPersisted) {
-		void removeStorage('local', [stateKey(target.userId), heartbeatKey(target.userId)]);
+		void removeStorage('local', [
+			stateKey(target.userId, target.listKind),
+			heartbeatKey(target.userId, target.listKind)
+		]);
 	}
 
 	if (session !== target) return;
@@ -462,7 +557,7 @@ async function runScan(target: ScanSession, resume: FriendScanResume | null): Pr
 					percent: Math.max(target.state.percent, percent),
 					...(detail ? { detail, counts: detail.counts ?? target.state.counts } : {})
 				};
-				publish(target);
+				schedulePublish(target);
 				schedulePersist(target);
 			},
 			controller.signal,
@@ -475,7 +570,11 @@ async function runScan(target: ScanSession, resume: FriendScanResume | null): Pr
 				},
 				onFriendResult: (friendId, category, fromIntegration, combined) => {
 					if (session !== target || controller.signal.aborted) return;
-					target.statuses.set(friendId, combined);
+					if (keepCombinedStatus(category)) {
+						target.statuses.set(friendId, combined);
+					} else {
+						target.statuses.delete(friendId);
+					}
 					target.buckets.set(friendId, { category, fromIntegration });
 					recordFriendScanResult(userId, friendId, category, combined);
 					schedulePersist(target);
@@ -483,11 +582,17 @@ async function runScan(target: ScanSession, resume: FriendScanResume | null): Pr
 				onFriendComplete: (friendId, combined) => {
 					if (session !== target || controller.signal.aborted) return;
 					target.completedIds.add(friendId);
-					target.statuses.set(friendId, combined);
+					const category = target.buckets.get(friendId)?.category ?? null;
+					if (keepCombinedStatus(category)) {
+						target.statuses.set(friendId, combined);
+					} else {
+						target.statuses.delete(friendId);
+					}
 					schedulePersist(target);
 				}
 			},
-			resume ?? undefined
+			resume ?? undefined,
+			target.listKind
 		);
 
 		if (session !== target || controller.signal.aborted) return;
@@ -520,21 +625,29 @@ async function runScan(target: ScanSession, resume: FriendScanResume | null): Pr
 	}
 }
 
-function createSession(userId: string, isOwnFriends: boolean): ScanSession {
+function createSession(
+	userId: string,
+	isOwnFriends: boolean,
+	listKind: FriendScanListKind
+): ScanSession {
 	const target: ScanSession = {
 		userId,
 		isOwnFriends,
+		listKind,
 		subscribers: 0,
 		controller: null,
 		releaseTimer: null,
 		persistTimer: null,
+		persistInFlight: false,
+		persistPending: false,
+		publishScheduled: false,
 		followTimer: null,
 		heartbeatTimer: null,
 		unsubscribeStorage: null,
 		following: false,
 		writerId: WRITER_ID,
 		lastSeenAt: 0,
-		state: emptyState(userId, isOwnFriends),
+		state: emptyState(userId, isOwnFriends, listKind),
 		friendIds: [],
 		statuses: new Map(),
 		buckets: new Map(),
@@ -548,7 +661,7 @@ function createSession(userId: string, isOwnFriends: boolean): ScanSession {
 
 async function initializeSession(target: ScanSession): Promise<void> {
 	try {
-		const persisted = await readPersisted(target.userId);
+		const persisted = await readPersisted(target.userId, target.listKind);
 		if (session !== target) return;
 
 		if (persisted) {
@@ -559,7 +672,7 @@ async function initializeSession(target: ScanSession): Promise<void> {
 
 			const heartbeat = await getStorage<PersistedHeartbeat | null>(
 				'local',
-				heartbeatKey(target.userId),
+				heartbeatKey(target.userId, target.listKind),
 				null
 			);
 			if (session !== target) return;
@@ -591,6 +704,7 @@ async function initializeSession(target: ScanSession): Promise<void> {
 			target.following = false;
 			target.writerId = WRITER_ID;
 			startHeartbeat(target);
+			persistNow(target);
 			void runScan(target, buildResume(target));
 			return;
 		}
@@ -598,6 +712,7 @@ async function initializeSession(target: ScanSession): Promise<void> {
 		target.following = false;
 		target.writerId = WRITER_ID;
 		startHeartbeat(target);
+		persistNow(target);
 		void runScan(target, null);
 	} catch (error) {
 		logger.error('Failed to restore friends scan state', error);
@@ -605,6 +720,7 @@ async function initializeSession(target: ScanSession): Promise<void> {
 		target.following = false;
 		target.writerId = WRITER_ID;
 		startHeartbeat(target);
+		persistNow(target);
 		void runScan(target, null);
 	}
 }
@@ -617,11 +733,17 @@ async function initializeSession(target: ScanSession): Promise<void> {
  *
  * Returns a release function for the component's cleanup.
  */
-export function joinFriendsScan(userId: string, isOwnFriends: boolean): () => void {
-	if (session !== null && session.userId !== userId) stopSession(session, false);
+export function joinFriendsScan(
+	userId: string,
+	isOwnFriends: boolean,
+	listKind: FriendScanListKind = 'friends'
+): () => void {
+	if (session !== null && (session.userId !== userId || session.listKind !== listKind)) {
+		stopSession(session, false);
+	}
 
 	if (session === null) {
-		session = createSession(userId, isOwnFriends);
+		session = createSession(userId, isOwnFriends, listKind);
 		session.subscribers = 1;
 		publish(session);
 		void initializeSession(session);
@@ -633,6 +755,7 @@ export function joinFriendsScan(userId: string, isOwnFriends: boolean): () => vo
 	session.subscribers += 1;
 	logger.debug('Friends scan: reusing in-memory session', {
 		userId,
+		listKind,
 		phase: session.state.phase,
 		percent: session.state.percent
 	});
@@ -650,11 +773,17 @@ function releaseFriendsScan(target: ScanSession): void {
  * Restart the scan for a user (the retry action). Subscribers are preserved so
  * every mounted panel follows the fresh run.
  */
-export function restartFriendsScan(userId: string, isOwnFriends: boolean): void {
-	if (session !== null && session.userId !== userId) stopSession(session, false);
+export function restartFriendsScan(
+	userId: string,
+	isOwnFriends: boolean,
+	listKind: FriendScanListKind = 'friends'
+): void {
+	if (session !== null && (session.userId !== userId || session.listKind !== listKind)) {
+		stopSession(session, false);
+	}
 
 	if (session === null) {
-		session = createSession(userId, isOwnFriends);
+		session = createSession(userId, isOwnFriends, listKind);
 		publish(session);
 	}
 
@@ -663,6 +792,9 @@ export function restartFriendsScan(userId: string, isOwnFriends: boolean): void 
 	clearFollowTimer(target);
 	target.controller?.abort();
 	target.controller = null;
+	target.unsubscribeStorage?.();
+	target.unsubscribeStorage = null;
+	target.persistPending = false;
 	target.following = false;
 	target.writerId = WRITER_ID;
 	target.friendIds = [];
@@ -670,10 +802,11 @@ export function restartFriendsScan(userId: string, isOwnFriends: boolean): void 
 	target.buckets.clear();
 	target.completedIds.clear();
 	target.hydratedIds.clear();
-	target.state = emptyState(userId, isOwnFriends);
+	target.state = emptyState(userId, isOwnFriends, target.listKind);
 	beginFriendsScan(userId);
 	publish(target);
 	startHeartbeat(target);
+	persistNow(target);
 	void runScan(target, null);
 }
 

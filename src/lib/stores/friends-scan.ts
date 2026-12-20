@@ -99,7 +99,13 @@ export function recordFriendScanResult(
 	} else {
 		categories.set(friendId, category);
 	}
-	statuses.set(friendId, combined);
+	// Safe friends are never opened in the filtered card grid; retaining their
+	// full provider payloads for every friend is the main memory cost of a scan.
+	if (category === null || category === 'safe') {
+		statuses.delete(friendId);
+	} else {
+		statuses.set(friendId, combined);
+	}
 	schedulePublish();
 }
 

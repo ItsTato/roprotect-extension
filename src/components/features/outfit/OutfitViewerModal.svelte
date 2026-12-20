@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { onDestroy } from 'svelte';
 	import { _ } from 'svelte-i18n';
 	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import {
@@ -44,6 +45,15 @@
 	let selectedOutfit = $state<OutfitWithThumbnail | null>(null);
 	let loadedCount = $state(0);
 	let rateLimitSeconds = $state(0);
+	let destroyed = false;
+
+	onDestroy(() => {
+		destroyed = true;
+	});
+
+	// Read through a helper so TS control-flow narrowing does not treat a flag
+	// mutated by onDestroy during awaits as always false.
+	const isDestroyed = (): boolean => destroyed;
 
 	const flagInfoById = $derived.by(() => {
 		const lookup = new SvelteMap<string, FlaggedOutfitInfo>();
@@ -178,8 +188,9 @@
 			let page = 1;
 			let hasMore = true;
 
-			while (hasMore) {
+			while (hasMore && !isDestroyed()) {
 				const result = await getUserOutfits(userId, page, VIEWER_ITEMS_PER_PAGE);
+				if (isDestroyed()) return;
 				collected.push(...result.outfits);
 				loadedCount = collected.length;
 
@@ -207,11 +218,13 @@
 				page++;
 			}
 
+			if (isDestroyed()) return;
 			allOutfits = collected;
 			currentPage = 1;
 			hasLoadedOnce = true;
 			logger.debug('Loaded all outfits for viewer', { total: allOutfits.length });
 		} catch (error) {
+			if (isDestroyed()) return;
 			hasError = true;
 			hasLoadedOnce = true;
 			const err = asApiError(error);
@@ -224,7 +237,7 @@
 				logger.error('Failed to load outfits:', error);
 			}
 		} finally {
-			isLoading = false;
+			if (!isDestroyed()) isLoading = false;
 		}
 	}
 

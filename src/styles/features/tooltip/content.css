@@ -86,6 +86,110 @@
 }
 
 /* =================================
+   HOVER PROVIDER PREVIEW
+   ================================= */
+
+@utility tooltip-provider-preview {
+	@apply flex flex-col gap-2 text-start;
+}
+
+@utility tooltip-provider-preview-row {
+	@apply flex flex-col gap-1.5 rounded-md border p-2.5;
+	background-color: var(--color-bg-tertiary);
+	border-color: var(--color-border-subtle);
+}
+
+@utility tooltip-provider-preview-row-flagged {
+	border-color: color-mix(in srgb, var(--color-status-unsafe) 35%, transparent);
+}
+
+@utility tooltip-provider-preview-header {
+	@apply flex items-center gap-2;
+}
+
+@utility tooltip-provider-preview-identity {
+	@apply flex min-w-0 flex-1 items-center gap-2;
+}
+
+@utility tooltip-provider-preview-logo {
+	@apply h-5 w-auto shrink-0 rounded-sm object-contain;
+	max-inline-size: 5.5rem;
+	background-color: var(--color-surface-primary);
+}
+
+@utility tooltip-provider-preview-name {
+	@apply truncate text-xs font-semibold;
+	color: var(--color-text-heading);
+}
+
+@utility tooltip-provider-preview-name-fallback {
+	@apply hidden;
+}
+
+@utility tooltip-preview-brand {
+	@apply flex items-center justify-start px-3 py-2;
+}
+
+@utility tooltip-preview-brand-logo {
+	@apply inline-flex items-center;
+
+	& img {
+		@apply block h-5 w-auto;
+	}
+}
+
+@utility tooltip-provider-preview-status {
+	@apply inline-flex shrink-0 items-center gap-1 text-[11px] font-medium whitespace-nowrap;
+	color: var(--color-text-subtle);
+}
+
+@utility tooltip-provider-preview-status-flagged {
+	color: var(--color-status-unsafe);
+}
+
+@utility tooltip-provider-preview-status-text {
+	max-inline-size: 9rem;
+	overflow: hidden;
+	text-overflow: ellipsis;
+}
+
+@utility tooltip-provider-preview-category {
+	@apply opacity-75;
+}
+
+@utility tooltip-provider-preview-reasons {
+	@apply flex flex-col gap-1.5 border-bs pt-1.5;
+	border-color: var(--color-border-subtle);
+}
+
+@utility tooltip-provider-preview-reason {
+	@apply flex flex-col gap-1 rounded-sm border px-2 py-1.5;
+	background-color: var(--color-reason-bg);
+	border-color: var(--color-border-subtle);
+}
+
+@utility tooltip-provider-preview-reason-head {
+	@apply text-[11px] font-semibold;
+	color: var(--color-reason-header);
+}
+
+@utility tooltip-provider-preview-reason-message {
+	@apply text-[11px] leading-snug;
+	color: var(--color-reason-message);
+}
+
+@utility tooltip-provider-preview-evidence {
+	@apply flex flex-wrap gap-1;
+}
+
+@utility tooltip-provider-preview-evidence-item {
+	@apply rounded-sm border px-1.5 py-0.5 text-[10px];
+	background-color: var(--color-evidence-bg);
+	border-color: var(--color-border-subtle);
+	color: var(--color-evidence-text);
+}
+
+/* =================================
    INDICATOR HINTS
    ================================= */
 

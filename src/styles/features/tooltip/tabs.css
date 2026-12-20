@@ -7,7 +7,7 @@
 }
 
 @utility tooltip-tab {
-	@apply text-xs-plus flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-md border-none bg-transparent font-semibold;
+	@apply text-xs-plus relative flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-md border-none bg-transparent font-semibold;
 	padding: 0.3125rem 0.5rem;
 	letter-spacing: 0.02em;
 	color: var(--color-text-subtle);
@@ -82,4 +82,14 @@
 
 @utility tooltip-tab-name-fallback {
 	@apply hidden;
+}
+
+@utility tooltip-tab-flagged-indicator {
+	@apply pointer-events-none absolute rounded-full;
+	top: 1px;
+	inset-inline-end: 1px;
+	inline-size: 11px;
+	block-size: 11px;
+	background-color: var(--color-status-unsafe);
+	box-shadow: 0 0 0 2px var(--color-bg-content);
 }

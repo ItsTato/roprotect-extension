@@ -130,8 +130,8 @@ export function getFlaggingResult<T extends UserStatus | GroupStatus>(
 	const pasc = authoritativePascResult(status);
 	if (pasc) return isActionableResult(pasc) ? pasc : undefined;
 
-	// System APIs have priority in order: pasc > scsn > rab > tase
-	const systemOrder = ['system-pasc', 'system-scsn', 'system-rab', 'system-tase'];
+	// System APIs have priority in order: pasc > scsn > rab > tase > simmer
+	const systemOrder = ['system-pasc', 'system-scsn', 'system-rab', 'system-tase', 'system-simmer'];
 
 	for (const id of systemOrder) {
 		const result = status.get(id);
@@ -201,7 +201,13 @@ export function pickCustomApiFallback<T extends UserStatus | GroupStatus>(
 
 // The system providers, most trusted first. Only used to break ties between equally severe
 // verdicts, never to let a milder provider outrank a more severe one.
-const SYSTEM_API_ORDER = ['system-pasc', 'system-scsn', 'system-rab', 'system-tase'] as const;
+const SYSTEM_API_ORDER = [
+	'system-pasc',
+	'system-scsn',
+	'system-rab',
+	'system-tase',
+	'system-simmer'
+] as const;
 
 type SystemApiId = (typeof SYSTEM_API_ORDER)[number];
 
@@ -282,14 +288,28 @@ export function withUpdatedProviderData<T extends UserStatus | GroupStatus>(
 	return next;
 }
 
+const SYSTEM_FLAG_SEVERITY: Record<number, number> = {
+	[STATUS.FLAGS.UNSAFE]: 0,
+	[STATUS.FLAGS.REDACTED]: 1,
+	[STATUS.FLAGS.MIXED]: 2,
+	[STATUS.FLAGS.PENDING]: 3,
+	[STATUS.FLAGS.PAST_OFFENDER]: 4,
+	[STATUS.FLAGS.QUEUED]: 5,
+	[STATUS.FLAGS.PROVISIONAL]: 6,
+	[STATUS.FLAGS.UNKNOWN]: 7,
+	[STATUS.FLAGS.SAFE]: 8
+};
+
+function systemFlagSeverity(flagType: number): number {
+	return SYSTEM_FLAG_SEVERITY[flagType] ?? Number.MAX_SAFE_INTEGER;
+}
+
 // The system provider whose verdict should stand for the user as a whole, as [apiId, result].
 //
-// RoProtect runs three independent services (SIGMANET, RAB, TASE) and they regularly disagree:
-// a user can be clean on one and flagged on another. Taking whichever provider answered first
-// would let a clean SIGMANET verdict hide a TASE detection, so an actionable flag from any
-// provider wins outright and the most severe one wins among several. When nothing is
-// actionable the order above decides, which keeps non-flagged states such as QUEUED or
-// PROVISIONAL intact.
+// RoProtect runs several independent services (SIGMANET, RAB, Simmer, TASE) and they regularly
+// disagree: a user can be clean on one and flagged on another. Taking whichever provider answered
+// first would let a clean SIGMANET verdict hide a TASE detection, so the most severe verdict wins
+// across all providers (e.g. Past Offender beats Safe). Ties keep the provider order above.
 //
 // PASC sits above all of that: a present PASC record replaces the computed verdict
 // outright (even a downgrade to SAFE), so it is checked first. Absent, errored, or
@@ -309,19 +329,15 @@ export function pickHighestSeveritySystemResult<T extends UserStatus | GroupStat
 	}
 
 	let best: [string, CustomApiResult<T>] | undefined;
-	let bestRank = ACTIONABLE_FLAG_SEVERITY.length;
+	let bestRank = Number.POSITIVE_INFINITY;
 
 	const consider = (id: string, result: CustomApiResult<T>) => {
 		if (!result.data) return;
-		const rank = ACTIONABLE_FLAG_SEVERITY.indexOf(result.data.flagType);
-		if (rank !== -1) {
-			if (rank < bestRank) {
-				bestRank = rank;
-				best = [id, result];
-			}
-			return;
+		const rank = systemFlagSeverity(result.data.flagType);
+		if (rank < bestRank) {
+			bestRank = rank;
+			best = [id, result];
 		}
-		best ??= [id, result];
 	};
 
 	for (const id of SYSTEM_API_ORDER) {
@@ -384,6 +400,20 @@ const ACTIONABLE_FLAG_TYPES = new Set<number>([
 	STATUS.FLAGS.MIXED,
 	STATUS.FLAGS.REDACTED
 ]);
+
+const PROVIDER_FLAGGED_TYPES = new Set<number>([
+	...ACTIONABLE_FLAG_TYPES,
+	STATUS.FLAGS.PAST_OFFENDER
+]);
+
+// True when a provider result carries a flag worth surfacing as a provider flag
+// (includes Past Offender, which is not otherwise in the actionable set).
+export function isProviderFlaggedResult<T extends UserStatus | GroupStatus>(
+	result: CustomApiResult<T> | null | undefined
+): boolean {
+	const flagType = result?.data?.flagType;
+	return flagType !== undefined && PROVIDER_FLAGGED_TYPES.has(flagType);
+}
 
 // Same actionable set ordered most severe first, so a user flagged by several custom APIs is
 // bucketed by its worst verdict rather than by whichever API happened to answer first

@@ -33,6 +33,9 @@
 	$effect(() => {
 		void $selectedFriendsCategory;
 		page = 1;
+		infoById.clear();
+		presenceById.clear();
+		lastRequestedIds = '';
 	});
 
 	$effect(() => {

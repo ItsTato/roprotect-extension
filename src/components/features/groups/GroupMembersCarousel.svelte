@@ -130,9 +130,10 @@
 		const trackedReady = activeTab === 'tracked' && trackedUsers.length > 0;
 		if (!byRoleReady && !trackedReady) return;
 
-		requestAnimationFrame(() => {
+		const frame = requestAnimationFrame(() => {
 			applyToTiles();
 		});
+		return () => cancelAnimationFrame(frame);
 	});
 
 	$effect(() => {
@@ -179,6 +180,7 @@
 			isLoadingMembers = true;
 			membersHidden = false;
 			mountedComponents.destroyAll();
+			userStatuses.clear();
 
 			// Display remaining members for carryover-only page
 			let available: GroupMember[];
@@ -267,6 +269,7 @@
 	function handleTabChange(tab: ViewTab) {
 		if (tab === activeTab) return;
 		mountedComponents.destroyAll();
+		userStatuses.clear();
 		activeTab = tab;
 
 		if (tab === 'tracked' && !hasLoadedTracked) {
@@ -282,6 +285,7 @@
 			isLoadingTracked = true;
 			trackedError = null;
 			mountedComponents.destroyAll();
+			userStatuses.clear();
 
 			const response = await apiClient.getGroupTrackedUsers(
 				groupId,
@@ -716,6 +720,8 @@
 	}
 
 	function cleanup() {
+		byRoleBatch.abort();
+		trackedBatch.abort();
 		mountedComponents.destroyAll();
 		userStatuses.clear();
 		presences.clear();

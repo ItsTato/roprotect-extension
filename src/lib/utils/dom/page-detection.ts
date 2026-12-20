@@ -50,12 +50,13 @@ export function detectPageType(url: string): PageType | null {
 	}
 }
 
-export type FriendsListTab = 'friends' | 'followers' | 'following';
+export type FriendsListTab = 'friends' | 'followers' | 'following' | 'requests';
 
 export function getFriendsListTab(): FriendsListTab {
 	const tab = globalThis.location.hash.match(/^#!?\/?([^/#?&]*)/)?.[1];
 	if (tab === 'followers') return 'followers';
 	if (tab === 'following') return 'following';
+	if (tab === 'requests') return 'requests';
 	return 'friends';
 }
 

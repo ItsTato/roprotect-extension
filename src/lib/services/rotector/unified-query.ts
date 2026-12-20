@@ -26,6 +26,9 @@ import { get } from 'svelte/store';
 interface QueryMultipleUsersOptions {
 	lookupContext?: string | undefined;
 	signal?: AbortSignal | undefined;
+	// Long-running scans can stream updates through onUpdate without retaining
+	// every resolved user's full provider payload until the batch finishes.
+	retainResults?: boolean | undefined;
 	onUpdate?:
 		| ((
 				userId: string,
@@ -45,7 +48,13 @@ export interface BatchProviderProgress {
 	total: number;
 }
 
-const SYSTEM_API_IDS = ['system-scsn', 'system-rab', 'system-tase', 'system-pasc'] as const;
+const SYSTEM_API_IDS = [
+	'system-scsn',
+	'system-rab',
+	'system-tase',
+	'system-pasc',
+	'system-simmer'
+] as const;
 
 // SCSN answers slowly, so split it into smaller chunks: the first answers land
 // sooner (progress keeps moving) and less work is lost when a chunk times out.
@@ -215,6 +224,7 @@ export async function queryMultipleUsers(
 ): Promise<Map<string, CombinedStatus<UserStatus>>> {
 	const lookupContext = options?.lookupContext;
 	const signal = options?.signal;
+	const retainResults = options?.retainResults ?? true;
 	const onUpdate = options?.onUpdate;
 
 	if (signal?.aborted) {
@@ -290,6 +300,15 @@ export async function queryMultipleUsers(
 			resolvedCounts.set(api.id, (resolvedCounts.get(api.id) ?? 0) + 1);
 		}
 		onUpdate?.(userId, new Map(combined), snapshotProviders());
+		if (
+			!retainResults &&
+			enabledApis.every((enabledApi) => {
+				const result = combined.get(enabledApi.id);
+				return result && !result.loading;
+			})
+		) {
+			results.delete(userId);
+		}
 	};
 
 	const systemApis = enabledApis.filter(isSystemApi);
@@ -323,6 +342,18 @@ export async function queryMultipleUsers(
 	): { data?: UserStatus } => {
 		if (userStatus) return { data: userStatus };
 		if (api.id === 'system-pasc') return {};
+		if (api.id === 'system-simmer') {
+			// Simmer omits unknown users from batch responses; mirror its single
+			// lookup's explicit not-in-database safe record so the tab stays readable.
+			return {
+				data: parseUserStatus({
+					id: Number.parseInt(userId, 10),
+					flagType: STATUS.FLAGS.SAFE,
+					confidence: 0.95,
+					badges: [{ text: 'SIMMER - Not in database' }]
+				})
+			};
+		}
 		return {
 			data: parseUserStatus({ id: Number.parseInt(userId, 10), flagType: STATUS.FLAGS.SAFE })
 		};

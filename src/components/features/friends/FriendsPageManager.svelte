@@ -1,14 +1,20 @@
 <script lang="ts">
+	import { get } from 'svelte/store';
 	import { mount, unmount } from 'svelte';
 	import { waitForElement } from '@/lib/utils/dom/element-waiter';
 	import { COMPONENT_CLASSES, PAGE_TYPES } from '@/lib/types/constants';
 	import { FRIENDS_SELECTORS } from '@/lib/controllers/selectors/friends';
 	import { getLoggedInUserId } from '@/lib/utils/client-id';
-	import { getFriendsListTab, normalizePathname } from '@/lib/utils/dom/page-detection';
+	import {
+		getFriendsListTab,
+		normalizePathname,
+		type FriendsListTab
+	} from '@/lib/utils/dom/page-detection';
 	import { extractIdFromUrl } from '@/lib/utils/dom/sanitizer';
-	import { selectedFriendsCategory } from '@/lib/stores/friends-scan';
+	import { friendsScanStore, selectedFriendsCategory } from '@/lib/stores/friends-scan';
+	import type { FriendScanListKind } from '@/lib/services/rotector/scan-jobs';
 	import UserListManager from '../lists/UserListManager.svelte';
-	import FriendsScanPanel from './FriendsScanPanel.svelte';
+	import FriendsScanBar from './FriendsScanBar.svelte';
 	import FriendsTagFilters from './FriendsTagFilters.svelte';
 	import FriendsFilteredView from './FriendsFilteredView.svelte';
 
@@ -19,48 +25,88 @@
 	let { onMount }: Props = $props();
 
 	let showFriendsList = $state(false);
+	let currentTab = $state<FriendsListTab>(getFriendsListTab());
 	let scanBarContainer: HTMLElement | null = null;
 	let scanBarCleanup: (() => void) | null = null;
 	let scanBarSetupInFlight = false;
+	let scanGeneration = 0;
 	let syntheticChipRow: HTMLElement | null = null;
 	let tagFiltersHost: HTMLElement | null = null;
 	let tagFiltersComponent: ReturnType<typeof mount> | null = null;
 	let filteredHost: HTMLElement | null = null;
 	let filteredComponent: ReturnType<typeof mount> | null = null;
 	let hiddenNativeElements: HTMLElement[] = [];
+	let requestFilterObserver: MutationObserver | null = null;
+	let requestFilterList: HTMLElement | null = null;
+	const hiddenRequestCards: HTMLElement[] = [];
 
 	$effect(() => {
 		void waitForElement(FRIENDS_SELECTORS.CONTAINER).then((r) => {
 			if (r.success) showFriendsList = true;
 		});
-		void setupScanBar();
+		handleHashChange();
 		onMount?.(cleanup);
 
 		globalThis.addEventListener('hashchange', handleHashChange);
+		// Roblox can swap the active list tab without a hashchange event firing.
+		const tabPoll = setInterval(handleHashChange, 500);
 
 		return () => {
+			clearInterval(tabPoll);
 			globalThis.removeEventListener('hashchange', handleHashChange);
 			cleanup();
 		};
 	});
 
 	// Selecting a tag swaps the native page list for a grid of the matching
-	// friends, leaving Roblox's own cards and pager hidden underneath. Clearing
-	// the tag restores them untouched.
+	// friends, leaving Roblox's own cards and pager hidden underneath. On the
+	// Requests tab the native cards are filtered in place so their Accept/Ignore
+	// buttons keep working. Clearing the tag restores the native view untouched.
 	$effect(() => {
-		if ($selectedFriendsCategory === null) {
+		const category = $selectedFriendsCategory;
+		void $friendsScanStore;
+		if (category === null) {
 			clearFilteredView();
+			clearRequestFilter();
 			return;
 		}
 		if (!showFriendsList) return;
-		setupFilteredView();
+		if (currentTab === 'requests') {
+			clearFilteredView();
+			applyRequestFilter();
+		} else if (currentTab === 'friends') {
+			clearRequestFilter();
+			setupFilteredView();
+		} else {
+			clearFilteredView();
+			clearRequestFilter();
+		}
 	});
 
+	function isFilterTab(tab: FriendsListTab): tab is 'friends' | 'requests' {
+		return tab === 'friends' || tab === 'requests';
+	}
+
+	function toListKind(tab: 'friends' | 'requests'): FriendScanListKind {
+		return tab;
+	}
+
 	function handleHashChange() {
-		if (isFriendsTab() && !scanBarContainer) {
-			void setupScanBar();
-		} else if (!isFriendsTab() && scanBarContainer) {
-			cleanupScanBar();
+		const tab = getFriendsListTab();
+		const detached =
+			scanBarContainer !== null &&
+			(!scanBarContainer.isConnected || scanBarContainer.dataset['tab'] !== tab);
+		const needsSetup =
+			isFilterTab(tab) && (!scanBarContainer || !scanBarContainer.isConnected || detached);
+		if (tab === currentTab && (scanBarSetupInFlight || !needsSetup)) return;
+
+		if (tab !== currentTab) {
+			currentTab = tab;
+			selectedFriendsCategory.set(null);
+		}
+		cleanupScanBar();
+		if (isFilterTab(tab)) {
+			void setupScanBar(tab);
 		}
 	}
 
@@ -74,31 +120,34 @@
 		return null;
 	}
 
-	function isFriendsTab(): boolean {
-		return getFriendsListTab() === 'friends';
-	}
-
-	async function setupScanBar() {
-		if (!isFriendsTab()) return;
+	async function setupScanBar(tab: 'friends' | 'requests') {
+		if (!isFilterTab(tab)) return;
 		if (scanBarContainer || scanBarSetupInFlight) return;
 
 		const userId = getUserIdFromUrl();
 		if (!userId) return;
 
 		scanBarSetupInFlight = true;
+		const generation = scanGeneration;
 		try {
 			const headerResult = await waitForElement('.friends-content .container-header');
-			if (!headerResult.success) return;
+			if (!headerResult.success || generation !== scanGeneration) return;
+			if (getFriendsListTab() !== tab) return;
 
 			const header = headerResult.element;
 
 			const container = document.createElement('span');
 			container.className = COMPONENT_CLASSES.FRIENDS_SCAN_HOST;
+			container.dataset['tab'] = tab;
 
 			// Prefer Roblox's chip filter row so the trigger lines up with the
 			// friends-page filters; fall back to the search field wrapper on
 			// third-party reshuffles (Roseal) that move the header around.
 			const chipFilters = await resolveChipFiltersRow(header);
+			if (generation !== scanGeneration) return;
+			if (getFriendsListTab() !== tab) return;
+			if (!header.isConnected) return;
+
 			if (chipFilters) {
 				chipFilters.insertBefore(container, chipFilters.firstElementChild);
 				mountTagFilters(chipFilters);
@@ -119,34 +168,38 @@
 			}
 			scanBarContainer = container;
 
-			const component = mount(FriendsScanPanel, {
+			const component = mount(FriendsScanBar, {
 				target: container,
-				props: { userId, isOwnFriends: userId === getLoggedInUserId() }
+				props: {
+					userId,
+					isOwnFriends: userId === getLoggedInUserId(),
+					listKind: toListKind(tab)
+				}
 			});
 
 			scanBarCleanup = () => {
 				void unmount(component);
 			};
 		} finally {
-			scanBarSetupInFlight = false;
+			if (generation === scanGeneration) {
+				scanBarSetupInFlight = false;
+			}
 		}
 	}
 
 	// Roblox only renders its All/Trusted chip row when the current user is
 	// looking at their own friends list (and the trusted-friends hub is on).
-	// Another user's list has no row at all, so the trigger and tag chips would
-	// otherwise be dropped into the search field's row. Recreate the chip row
-	// with Roblox's own class so it inherits the native column layout, gap and
-	// margins and sits under the search field exactly like it does on our own.
+	// Other views (another user's list, Requests) have no row at all, so recreate
+	// the chip row with Roblox's own class so the bar and tag chips inherit the
+	// native column layout, gap and margins.
 	async function resolveChipFiltersRow(header: Element): Promise<Element | null> {
 		const nativeRow = header.querySelector<HTMLElement>('.chip-filters-container');
 		if (nativeRow) return nativeRow;
 
 		// The header exists before Roblox renders its chip row, so give React
 		// the same window the previous implementation did before deciding the
-		// row will never appear (which is always the case on another user's
-		// list). Appending too early means React replaces the header contents
-		// and our trigger never shows up.
+		// row will never appear. Appending too early means React replaces the
+		// header contents and our trigger never shows up.
 		const chipResult = await waitForElement('.friends-content .chip-filters-container', {
 			maxRetries: 8,
 			baseDelay: 100,
@@ -157,7 +210,6 @@
 		// Roseal splits the header into left/right columns; keep using its
 		// search-field fallback rather than appending into a reshuffled header.
 		if (header.querySelector('.friends-left, .friends-right')) return null;
-		if (!header.querySelector('.friends-subtitle')) return null;
 
 		const row = document.createElement('div');
 		row.className = 'chip-filters-container rotector-friends-chip-row';
@@ -236,7 +288,66 @@
 		hiddenNativeElements = [];
 	}
 
+	function extractCardUserId(card: Element): string | null {
+		const link = card.querySelector(FRIENDS_SELECTORS.PROFILE_LINK);
+		const href = link?.getAttribute('href');
+		if (!href) return null;
+		return extractIdFromUrl(href, /\/users\/(\d+)/);
+	}
+
+	// Filters native request cards in place, preserving their Ignore/Accept
+	// buttons. Newly rendered cards are picked up through the observer.
+	function applyRequestFilter() {
+		const category = get(selectedFriendsCategory);
+		if (category === null) {
+			clearRequestFilter();
+			return;
+		}
+
+		const list = document.querySelector<HTMLElement>(
+			`.friends-content ${FRIENDS_SELECTORS.CONTAINER}`
+		);
+		if (!list) return;
+
+		const scan = get(friendsScanStore);
+		for (const card of list.querySelectorAll<HTMLElement>(FRIENDS_SELECTORS.CARD.CONTAINER)) {
+			const userId = extractCardUserId(card);
+			const matches = userId !== null && scan.categories.get(userId) === category;
+			const hiddenIndex = hiddenRequestCards.indexOf(card);
+			if (matches) {
+				if (hiddenIndex !== -1) {
+					hiddenRequestCards.splice(hiddenIndex, 1);
+					card.hidden = false;
+				}
+			} else {
+				if (hiddenIndex === -1) hiddenRequestCards.push(card);
+				card.hidden = true;
+			}
+		}
+
+		if (requestFilterList !== list) {
+			requestFilterObserver?.disconnect();
+			requestFilterObserver = new MutationObserver(() => {
+				applyRequestFilter();
+			});
+			requestFilterObserver.observe(list, { childList: true, subtree: true });
+			requestFilterList = list;
+		}
+	}
+
+	function clearRequestFilter() {
+		requestFilterObserver?.disconnect();
+		requestFilterObserver = null;
+		requestFilterList = null;
+		for (const card of hiddenRequestCards) {
+			card.hidden = false;
+		}
+		hiddenRequestCards.length = 0;
+	}
+
 	function cleanupScanBar() {
+		scanGeneration += 1;
+		scanBarSetupInFlight = false;
 		if (scanBarCleanup) {
 			scanBarCleanup();
 			scanBarCleanup = null;
@@ -251,6 +362,7 @@
 			syntheticChipRow = null;
 		}
 		clearFilteredView();
+		clearRequestFilter();
 	}
 
 	function cleanup() {

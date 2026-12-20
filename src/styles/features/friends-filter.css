@@ -51,6 +51,12 @@
    FILTERED NATIVE CARD GRID
    ================================= */
 
+/* Keep native request cards hidden when filtered out, even if Roblox's own
+   card display rule would otherwise override the hidden attribute. */
+.friends-content .avatar-cards .list-item.avatar-card[hidden] {
+	display: none !important;
+}
+
 @utility rotector-friends-filtered-host {
 	/* Sits exactly where the native page's card list would have been. */
 	display: block;
